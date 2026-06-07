@@ -1,0 +1,1033 @@
+#include "GenomeEditorWindow.h"
+
+#include <boost/range/adaptor/indexed.hpp>
+
+#include <ImFileDialog.h>
+#include <imgui.h>
+
+#include "Fonts/IconsFontAwesome5.h"
+
+#include "Base/GlobalSettings.h"
+#include "Base/StringHelper.h"
+#include "EngineInterface/SimulationFacade.h"
+#include "EngineInterface/GenomeDescriptionService.h"
+#include "EngineInterface/Colors.h"
+#include "EngineInterface/SimulationParameters.h"
+#include "EngineInterface/PreviewDescriptionService.h"
+#include "PersisterInterface/SerializerService.h"
+#include "EngineInterface/ShapeGenerator.h"
+
+#include "AlienImGui.h"
+#include "CellFunctionStrings.h"
+#include "DelayedExecutionController.h"
+#include "EditorModel.h"
+#include "GenericFileDialog.h"
+#include "GenericMessageDialog.h"
+#include "OverlayController.h"
+#include "StyleRepository.h"
+#include "Viewport.h"
+#include "HelpStrings.h"
+#include "UploadSimulationDialog.h"
+#include "ChangeColorDialog.h"
+#include "EditorController.h"
+
+namespace
+{
+    auto const PreviewHeight = 300.0f;
+    auto const ContentHeaderTextWidth = 215.0f;
+    auto const ContentTextWidth = 190.0f;
+    auto const DynamicTableHeaderColumnWidth = 335.0f;
+    auto const DynamicTableColumnWidth = 308.0f;
+    auto const SubWindowRightMargin = 0.0f;
+}
+
+void GenomeEditorWindow::initIntern(SimulationFacade simulationFacade)
+{
+    _simulationFacade = simulationFacade;
+
+    _tabDatas = {TabData()};
+
+    auto path = std::filesystem::current_path();
+    if (path.has_parent_path()) {
+        path = path.parent_path();
+    }
+    _startingPath = GlobalSettings::get().getValue("windows.genome editor.starting path", path.string());
+    _previewHeight = GlobalSettings::get().getValue("windows.genome editor.preview height", scale(PreviewHeight));
+    ChangeColorDialog::get().setup([&] { return getCurrentGenome(); }, [&](GenomeDescription const& genome) { setCurrentGenome(genome); });
+}
+
+void GenomeEditorWindow::shutdownIntern()
+{
+    GlobalSettings::get().setValue("windows.genome editor.starting path", _startingPath);
+    GlobalSettings::get().setValue("windows.genome editor.preview height", _previewHeight);
+}
+
+void GenomeEditorWindow::openTab(GenomeDescription const& genome, bool openGenomeEditorIfClosed)
+{
+    if (openGenomeEditorIfClosed) {
+        setOn(false);
+        delayedExecution([this] { setOn(true); });
+    }
+    if (_tabDatas.size() == 1 && _tabDatas.front().genome.cells.empty()) {
+        _tabDatas.clear();
+    }
+    std::optional<int> tabIndex;
+    for (auto const& [index, tabData] : _tabDatas | boost::adaptors::indexed(0)) {
+        if (tabData.genome == genome) {
+            tabIndex = toInt(index);
+        }
+    }
+    if (tabIndex) {
+        _tabIndexToSelect = *tabIndex;
+    } else {
+        scheduleAddTab(genome);
+    }
+}
+
+GenomeDescription const& GenomeEditorWindow::getCurrentGenome() const
+{
+    return _tabDatas.at(_selectedTabIndex).genome;
+}
+
+GenomeEditorWindow::GenomeEditorWindow()
+    : AlienWindow("基因组编辑器", "windows.genome editor", false)
+{}
+
+namespace
+{
+    std::string
+    generateShortDescription(int index, CellGenomeDescription const& cell, std::optional<ShapeGeneratorResult> const& shapeGeneratorResult, bool isFirstOrLast)
+    {
+        auto result = "No. " + std::to_string(index + 1) + ", 类型: " + Const::CellFunctionToStringMap.at(cell.getCellFunctionType())
+            + ", 颜色: " + std::to_string(cell.color);
+        if (!isFirstOrLast) {
+            auto referenceAngle = shapeGeneratorResult ? shapeGeneratorResult->angle : cell.referenceAngle;
+            result += ", 角度: " + StringHelper::format(referenceAngle, 1);
+        }
+        result += ", 能量: " + StringHelper::format(cell.energy, 1);
+        return result;
+    }
+}
+
+void GenomeEditorWindow::processIntern()
+{
+    processToolbar();
+    processEditor();
+}
+
+bool GenomeEditorWindow::isShown()
+{
+    return _on && EditorController::get().isOn();
+}
+
+void GenomeEditorWindow::processToolbar()
+{
+    if (_tabDatas.empty()) {
+        return;
+    }
+    auto& selectedTab = _tabDatas.at(_selectedTabIndex);
+
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_FOLDER_OPEN))) {
+        onOpenGenome();
+    }
+    AlienImGui::Tooltip("从文件打开基因组");
+
+    ImGui::SameLine();
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_SAVE))) {
+        onSaveGenome();
+    }
+    AlienImGui::Tooltip("将基因组保存到文件");
+
+    ImGui::SameLine();
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_UPLOAD))) {
+        onUploadGenome();
+    }
+    AlienImGui::Tooltip("与其他用户分享你的基因组：\n当前基因组将上传到服务器，并在浏览器中可见。");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_COPY))) {
+        _copiedGenome = GenomeDescriptionService::get().convertDescriptionToBytes(selectedTab.genome);
+        printOverlayMessage("基因组已复制");
+    }
+    AlienImGui::Tooltip("复制基因组");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_PLUS))) {
+        onAddNode();
+    }
+    AlienImGui::Tooltip("添加细胞");
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(selectedTab.genome.cells.empty());
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_MINUS))) {
+        onDeleteNode();
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("删除细胞");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    auto& selectedNode = selectedTab.selectedNode;
+    ImGui::BeginDisabled(!(selectedNode && *selectedNode > 0));
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_CHEVRON_UP))) {
+        onNodeDecreaseSequenceNumber();
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("减小所选细胞的序号");
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!(selectedNode && *selectedNode < selectedTab.genome.cells.size() - 1));
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_CHEVRON_DOWN))) {
+        onNodeIncreaseSequenceNumber();
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("增大所选细胞的序号");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(selectedTab.genome.cells.empty());
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_EXPAND_ARROWS_ALT))) {
+        _expandNodes = true;
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("展开所有细胞");
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(selectedTab.genome.cells.empty());
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_COMPRESS_ARROWS_ALT))) {
+        _expandNodes = false;
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("折叠所有细胞");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(selectedTab.genome.cells.empty());
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_PALETTE))) {
+        ChangeColorDialog::get().open();
+    }
+    ImGui::EndDisabled();
+    AlienImGui::Tooltip("更改所有特定颜色细胞的颜色");
+
+    ImGui::SameLine();
+    AlienImGui::ToolbarSeparator();
+
+    ImGui::SameLine();
+    if (AlienImGui::ToolbarButton(AlienImGui::ToolbarButtonParameters().text(ICON_FA_SEEDLING))) {
+        onCreateSpore();
+    }
+    AlienImGui::Tooltip("用当前基因组创建孢子");
+
+    AlienImGui::Separator();
+}
+
+void GenomeEditorWindow::processEditor()
+{
+    if (ImGui::BeginTabBar("##", ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_FittingPolicyResizeDown)) {
+
+        if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) {
+            scheduleAddTab(GenomeDescription());
+        }
+        AlienImGui::Tooltip("新建基因组");
+
+        std::optional<int> tabIndexToSelect = _tabIndexToSelect;
+        std::optional<int> tabToDelete;
+        _tabIndexToSelect.reset();
+
+        //process tabs
+        for (auto const& [index, tabData] : _tabDatas | boost::adaptors::indexed(0)) {
+
+            ImGui::PushID(tabData.id);
+            bool open = true;
+            bool* openPtr = nullptr;
+            if (_tabDatas.size() > 1) {
+                openPtr = &open;
+            }
+            int flags = (tabIndexToSelect && *tabIndexToSelect == index) ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+            if (ImGui::BeginTabItem(("基因组 " + std::to_string(index + 1)).c_str(), openPtr, flags)) {
+                _selectedTabIndex = toInt(index);
+                processTab(tabData);
+                ImGui::EndTabItem();
+            }
+            if (openPtr && *openPtr == false) {
+                tabToDelete = toInt(index);
+            }
+            ImGui::PopID();
+        }
+
+        //delete tab
+        if (tabToDelete.has_value()) {
+            _tabDatas.erase(_tabDatas.begin() + *tabToDelete);
+            if (_selectedTabIndex == _tabDatas.size()) {
+                _selectedTabIndex = toInt(_tabDatas.size() - 1);
+            }
+        }
+
+        //add tab
+        if (_tabToAdd.has_value()) {
+            _tabDatas.emplace_back(*_tabToAdd);
+            _tabToAdd.reset();
+        }
+
+        ImGui::EndTabBar();
+    }
+}
+
+void GenomeEditorWindow::processTab(TabData& tab)
+{
+    _previewHeight = std::min(ImGui::GetContentRegionAvail().y - 10.0f, std::max(10.0f, _previewHeight));
+    if (ImGui::BeginChild("##", ImVec2(0, ImGui::GetContentRegionAvail().y - _previewHeight), true)) {
+        AlienImGui::Group("常规属性");
+        processGenomeHeader(tab);
+
+        AlienImGui::Group("构造序列");
+        processConstructionSequence(tab);
+    }
+    ImGui::EndChild();
+
+    AlienImGui::MovableSeparator(AlienImGui::MovableSeparatorParameters().additive(false), _previewHeight);
+
+    AlienImGui::Group("预览（参考配置）", Const::GenomePreviewTooltip);
+    ImGui::SameLine();
+    if (ImGui::BeginChild("##child4", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+        showPreview(tab);
+    }
+    ImGui::EndChild();
+}
+
+void GenomeEditorWindow::processGenomeHeader(TabData& tab)
+{
+    AlienImGui::DynamicTableLayout table(DynamicTableHeaderColumnWidth);
+    if (table.begin()) {
+        std::vector ShapeStrings = {"自定义"s, "线段"s, "三角形"s, "矩形"s, "六边形"s, "环形"s, "管形"s, "棒棒糖"s, "小棒棒糖"s, "锯齿形"s};
+        auto origShape = tab.genome.header.shape;
+        if (AlienImGui::Combo(
+                AlienImGui::ComboParameters().name("几何形状").values(ShapeStrings).textWidth(ContentHeaderTextWidth).tooltip(Const::GenomeGeometryTooltip),
+                tab.genome.header.shape)) {
+            updateGeometry(tab.genome, origShape);
+        }
+        table.next();
+        AlienImGui::InputFloat(
+            AlienImGui::InputFloatParameters()
+                .name("连接距离")
+                .format("%.2f")
+                .step(0.05f)
+                .textWidth(ContentHeaderTextWidth)
+                .tooltip(Const::GenomeConnectionDistanceTooltip),
+            tab.genome.header.connectionDistance);
+        table.next();
+        AlienImGui::InputFloat(
+            AlienImGui::InputFloatParameters()
+                .name("刚度")
+                .format("%.2f")
+                .step(0.05f)
+                .textWidth(ContentHeaderTextWidth)
+                .tooltip(Const::GenomeStiffnessTooltip),
+            tab.genome.header.stiffness);
+        if (tab.genome.header.shape == ConstructionShape_Custom) {
+            table.next();
+            AlienImGui::AngleAlignmentCombo(
+                AlienImGui::AngleAlignmentComboParameters()
+                    .name("角度对齐")
+                    .textWidth(ContentHeaderTextWidth)
+                    .tooltip(Const::GenomeAngleAlignmentTooltip),
+                tab.genome.header.angleAlignment);
+        }
+        table.next();
+        AlienImGui::Checkbox(
+            AlienImGui::CheckboxParameters().name("分离").textWidth(ContentHeaderTextWidth).tooltip(Const::GenomeSeparationConstructionTooltip),
+            tab.genome.header.separateConstruction);
+        table.next();
+        if (!tab.genome.header.separateConstruction) {
+            AlienImGui::InputInt(
+                AlienImGui::InputIntParameters().name("分支数量").textWidth(ContentHeaderTextWidth).tooltip(Const::GenomeNumBranchesTooltip),
+                tab.genome.header.numBranches);
+            table.next();
+        }
+        AlienImGui::InputInt(
+            AlienImGui::InputIntParameters()
+                .name("每分支重复次数")
+                .infinity(true)
+                .textWidth(ContentHeaderTextWidth)
+                .tooltip(Const::GenomeRepetitionsPerBranchTooltip),
+            tab.genome.header.numRepetitions);
+        if (tab.genome.header.numRepetitions > 1) {
+            table.next();
+            AlienImGui::InputFloat(
+                AlienImGui::InputFloatParameters()
+                    .name("拼接角度 #1")
+                    .format("%.1f")
+                    .textWidth(ContentHeaderTextWidth)
+                    .tooltip(Const::GenomeConcatenationAngle1)
+                ,
+                tab.genome.header.concatenationAngle1);
+            table.next();
+            AlienImGui::InputFloat(
+                AlienImGui::InputFloatParameters()
+                    .name("拼接角度 #2")
+                    .format("%.1f")
+                    .textWidth(ContentHeaderTextWidth)
+                    .tooltip(Const::GenomeConcatenationAngle2),
+                tab.genome.header.concatenationAngle2);
+        }
+        table.end();
+    }
+    validateAndCorrect(tab.genome.header);
+}
+
+namespace 
+{
+    void applyNewCellFunction(CellGenomeDescription&cell, CellFunction type)
+    {
+        switch (type) {
+        case CellFunction_Neuron: {
+            cell.cellFunction = NeuronGenomeDescription();
+        } break;
+        case CellFunction_Transmitter: {
+            cell.cellFunction = TransmitterGenomeDescription();
+        } break;
+        case CellFunction_Constructor: {
+            cell.cellFunction = ConstructorGenomeDescription().setGenome(GenomeDescriptionService::get().convertDescriptionToBytes(GenomeDescription()));
+        } break;
+        case CellFunction_Sensor: {
+            cell.cellFunction = SensorGenomeDescription();
+        } break;
+        case CellFunction_Nerve: {
+            cell.cellFunction = NerveGenomeDescription();
+        } break;
+        case CellFunction_Attacker: {
+            cell.cellFunction = AttackerGenomeDescription();
+        } break;
+        case CellFunction_Injector: {
+            cell.cellFunction = InjectorGenomeDescription().setGenome(GenomeDescriptionService::get().convertDescriptionToBytes(GenomeDescription()));
+        } break;
+        case CellFunction_Muscle: {
+            cell.cellFunction = MuscleGenomeDescription();
+        } break;
+        case CellFunction_Defender: {
+            cell.cellFunction = DefenderGenomeDescription();
+        } break;
+        case CellFunction_Reconnector: {
+            cell.cellFunction = ReconnectorGenomeDescription();
+        } break;
+        case CellFunction_Detonator: {
+            cell.cellFunction = DetonatorGenomeDescription();
+        } break;
+        case CellFunction_None: {
+            cell.cellFunction.reset();
+        } break;
+        }
+    }
+}
+
+void GenomeEditorWindow::processConstructionSequence(TabData& tab)
+{
+    int index = 0;
+
+    auto shapeGenerator = ShapeGeneratorFactory::create(tab.genome.header.shape);
+    for (auto& cell : tab.genome.cells) {
+        auto isFirst = index == 0;
+        auto isLast = index == tab.genome.cells.size() - 1;
+        auto isFirstOrLast = isFirst || isLast;
+        std::optional<ShapeGeneratorResult> shapeGeneratorResult =
+            shapeGenerator ? std::make_optional(shapeGenerator->generateNextConstructionData()) : std::nullopt;
+
+        ImGui::PushID(index);
+
+        float h, s, v;
+        AlienImGui::ConvertRGBtoHSV(Const::IndividualCellColors[cell.color], h, s, v);
+        ImGui::PushStyleColor(ImGuiCol_Text, (ImVec4)ImColor::HSV(h, s * 0.5f, v));
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_Framed;
+
+        auto isNodeSelected = tab.selectedNode && *tab.selectedNode == index;
+        if (isNodeSelected) {
+            flags |= ImGuiTreeNodeFlags_Selected;
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Header, static_cast<ImVec4>(ImColor::HSV(0, 0, 0, 0)));
+        }
+        if (_nodeIndexToJump) {
+            if (_nodeIndexToJump == index) {
+                ImGui::SetScrollHereY();
+                ImGui::SetNextItemOpen(true);
+            } else {
+                ImGui::SetNextItemOpen(false);
+            }
+        }
+
+        if (_expandNodes) {
+            ImGui::SetNextItemOpen(*_expandNodes);
+        }
+        ImGui::PushFont(StyleRepository::get().getSmallBoldFont());
+        auto treeNodeOpen =
+            ImGui::TreeNodeEx((generateShortDescription(index, cell, shapeGeneratorResult, isFirstOrLast) + "###").c_str(), flags);
+        ImGui::PopFont();
+        if (!isNodeSelected) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) {
+            if (tab.selectedNode && *tab.selectedNode == index) {
+                tab.selectedNode.reset();
+            } else {
+                tab.selectedNode = index;
+            }
+        }
+        if (ImGui::IsItemToggledOpen()) {
+            tab.selectedNode = index;
+        }
+
+        if (treeNodeOpen) {
+            auto origCell = cell;
+            processNode(tab, cell, shapeGeneratorResult, isFirst, isLast);
+            if (origCell != cell) {
+                tab.selectedNode = index;
+            }
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        ++index;
+    }
+    _expandNodes.reset();
+    _nodeIndexToJump.reset();
+}
+
+void GenomeEditorWindow::processNode(
+    TabData& tab,
+    CellGenomeDescription& cell,
+    std::optional<ShapeGeneratorResult> const& shapeGeneratorResult,
+    bool isFirst,
+    bool isLast)
+{
+    auto type = cell.getCellFunctionType();
+    auto isFirstOrLast = isFirst || isLast;
+
+    AlienImGui::DynamicTableLayout table(DynamicTableColumnWidth);
+    if (table.begin()) {
+        if (AlienImGui::CellFunctionCombo(
+                AlienImGui::CellFunctionComboParameters().name("功能").textWidth(ContentTextWidth).tooltip(Const::getCellFunctionTooltip(type)), type)) {
+            applyNewCellFunction(cell, type);
+        }
+        table.next();
+        AlienImGui::ComboColor(AlienImGui::ComboColorParameters().name("颜色").textWidth(ContentTextWidth).tooltip(Const::GenomeColorTooltip), cell.color);
+        if (!isFirstOrLast) {
+            table.next();
+            auto referenceAngle = shapeGeneratorResult ? shapeGeneratorResult->angle : cell.referenceAngle;
+            if (AlienImGui::InputFloat(
+                    AlienImGui::InputFloatParameters().name("角度").textWidth(ContentTextWidth).format("%.1f").tooltip(Const::GenomeAngleTooltip), referenceAngle)) {
+                updateGeometry(tab.genome, tab.genome.header.shape);
+                tab.genome.header.shape = ConstructionShape_Custom;
+            }
+            cell.referenceAngle = referenceAngle;
+        }
+        table.next();
+        AlienImGui::InputFloat(
+            AlienImGui::InputFloatParameters().name("能量").textWidth(ContentTextWidth).format("%.1f").tooltip(Const::GenomeEnergyTooltip), cell.energy);
+        table.next();
+        AlienImGui::InputInt(
+            AlienImGui::InputIntParameters().name("执行编号").textWidth(ContentTextWidth).tooltip(Const::GenomeExecutionNumberTooltip),
+            cell.executionOrderNumber);
+        table.next();
+        AlienImGui::InputOptionalInt(
+            AlienImGui::InputIntParameters().name("输入执行编号").textWidth(ContentTextWidth).tooltip(Const::GenomeInputExecutionNumberTooltip),
+            cell.inputExecutionOrderNumber);
+        table.next();
+        AlienImGui::Checkbox(
+            AlienImGui::CheckboxParameters().name("阻止输出").textWidth(ContentTextWidth).tooltip(Const::GenomeBlockOutputTooltip), cell.outputBlocked);
+        table.next();
+        auto numRequiredAdditionalConnections =
+            shapeGeneratorResult ? shapeGeneratorResult->numRequiredAdditionalConnections : cell.numRequiredAdditionalConnections;
+        if (!isFirst && numRequiredAdditionalConnections) {
+            numRequiredAdditionalConnections = std::min(*numRequiredAdditionalConnections + 1, MAX_CELL_BONDS);
+        }
+        if (AlienImGui::InputOptionalInt(
+                AlienImGui::InputIntParameters().name("所需连接数").textWidth(ContentTextWidth).tooltip(Const::GenomeRequiredConnectionsTooltip),
+                numRequiredAdditionalConnections)) {
+            updateGeometry(tab.genome, tab.genome.header.shape);
+            tab.genome.header.shape = ConstructionShape_Custom;
+        }
+        if (!isFirst && numRequiredAdditionalConnections) {
+            numRequiredAdditionalConnections = *numRequiredAdditionalConnections - 1;
+        }
+        cell.numRequiredAdditionalConnections = numRequiredAdditionalConnections;
+
+        switch (type) {
+        case CellFunction_Neuron: {
+        } break;
+        case CellFunction_Transmitter: {
+            auto& transmitter = std::get<TransmitterGenomeDescription>(*cell.cellFunction);
+
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("能量分配")
+                    .values({"相连细胞", "传输器和构造器"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeTransmitterEnergyDistributionTooltip),
+                transmitter.mode);
+        } break;
+        case CellFunction_Constructor: {
+            auto& constructor = std::get<ConstructorGenomeDescription>(*cell.cellFunction);
+
+            int constructorMode = constructor.mode == 0 ? 0 : 1;
+            table.next();
+            if (AlienImGui::Combo(
+                    AlienImGui::ComboParameters()
+                        .name("激活模式")
+                        .textWidth(ContentTextWidth)
+                        .values({"手动", "自动"})
+                        .tooltip(Const::GenomeConstructorActivationModeTooltip),
+                    constructorMode)) {
+                constructor.mode = constructorMode;
+            }
+            if (constructorMode == 1) {
+                table.next();
+                AlienImGui::InputInt(
+                    AlienImGui::InputIntParameters().name("间隔").textWidth(ContentTextWidth).tooltip(Const::GenomeConstructorIntervalTooltip), constructor.mode);
+                if (constructor.mode < 0) {
+                    constructor.mode = 0;
+                }
+            }
+            table.next();
+            AlienImGui::InputInt(
+                AlienImGui::InputIntParameters()
+                    .name("后代激活时间")
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeConstructorOffspringActivationTime),
+                constructor.constructionActivationTime);
+            table.next();
+            AlienImGui::InputFloat(
+                AlienImGui::InputFloatParameters()
+                    .name("构造角度 #1")
+                    .format("%.1f")
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeConstructorAngle1Tooltip),
+                constructor.constructionAngle1);
+            table.next();
+            AlienImGui::InputFloat(
+                AlienImGui::InputFloatParameters()
+                    .name("构造角度 #2")
+                    .format("%.1f")
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeConstructorAngle2Tooltip),
+                constructor.constructionAngle2);
+        } break;
+        case CellFunction_Sensor: {
+            auto& sensor = std::get<SensorGenomeDescription>(*cell.cellFunction);
+
+            table.next();
+            AlienImGui::ComboOptionalColor(
+                AlienImGui::ComboColorParameters().name("扫描颜色").textWidth(ContentTextWidth).tooltip(Const::GenomeSensorScanColorTooltip), sensor.restrictToColor);
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("扫描突变体")
+                    .values({"无", "相同突变体", "其他突变体", "游离细胞", "手工细胞", "更简单的突变体", "更复杂的突变体"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::SensorRestrictToMutantsTooltip),
+                sensor.restrictToMutants);
+
+
+            table.next();
+            AlienImGui::InputFloat(
+                AlienImGui::InputFloatParameters()
+                    .name("最小密度")
+                    .format("%.2f")
+                    .step(0.05f)
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeSensorMinDensityTooltip),
+                sensor.minDensity);
+            table.next();
+            AlienImGui::InputOptionalInt(
+                AlienImGui::InputIntParameters().name("最小范围").textWidth(ContentTextWidth).tooltip(Const::GenomeSensorMinRangeTooltip), sensor.minRange);
+            table.next();
+            AlienImGui::InputOptionalInt(
+                AlienImGui::InputIntParameters().name("最大范围").textWidth(ContentTextWidth).tooltip(Const::GenomeSensorMaxRangeTooltip), sensor.maxRange);
+        } break;
+        case CellFunction_Nerve: {
+            auto& nerve = std::get<NerveGenomeDescription>(*cell.cellFunction);
+            bool pulseGeneration = nerve.pulseMode > 0;
+            table.next();
+            if (AlienImGui::Checkbox(
+                    AlienImGui::CheckboxParameters().name("生成脉冲").textWidth(ContentTextWidth).tooltip(Const::GenomeNerveGeneratePulsesTooltip),
+                    pulseGeneration)) {
+                nerve.pulseMode = pulseGeneration ? 1 : 0;
+            }
+            if (pulseGeneration) {
+                table.next();
+                AlienImGui::InputInt(
+                    AlienImGui::InputIntParameters().name("脉冲间隔").textWidth(ContentTextWidth).tooltip(Const::GenomeNervePulseIntervalTooltip),
+                    nerve.pulseMode);
+                bool alternation = nerve.alternationMode > 0;
+                table.next();
+                if (AlienImGui::Checkbox(
+                        AlienImGui::CheckboxParameters().name("交替脉冲").textWidth(ContentTextWidth).tooltip(Const::GenomeNerveAlternatingPulsesTooltip),
+                        alternation)) {
+                    nerve.alternationMode = alternation ? 1 : 0;
+                }
+                if (alternation) {
+                    table.next();
+                    AlienImGui::InputInt(
+                        AlienImGui::InputIntParameters().name("每相脉冲数").textWidth(ContentTextWidth).tooltip(Const::GenomeNervePulsesPerPhaseTooltip),
+                        nerve.alternationMode);
+                }
+            }
+        } break;
+        case CellFunction_Attacker: {
+            auto& attacker = std::get<AttackerGenomeDescription>(*cell.cellFunction);
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("能量分配")
+                    .values({"相连细胞", "传输器和构造器"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeAttackerEnergyDistributionTooltip),
+                attacker.mode);
+        } break;
+        case CellFunction_Injector: {
+            auto& injector = std::get<InjectorGenomeDescription>(*cell.cellFunction);
+
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("模式")
+                    .textWidth(ContentTextWidth)
+                    .values({"仅空细胞", "所有细胞"})
+                    .tooltip(Const::GenomeInjectorModeTooltip),
+                injector.mode);
+        } break;
+        case CellFunction_Muscle: {
+            auto& muscle = std::get<MuscleGenomeDescription>(*cell.cellFunction);
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("模式")
+                    .values({"移向传感器目标", "伸展和收缩", "弯曲"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeMuscleModeTooltip),
+                muscle.mode);
+        } break;
+        case CellFunction_Defender: {
+            auto& defender = std::get<DefenderGenomeDescription>(*cell.cellFunction);
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("模式")
+                    .values({"反攻击器", "反注入器"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::GenomeDefenderModeTooltip),
+                defender.mode);
+        } break;
+        case CellFunction_Reconnector: {
+            auto& reconnector = std::get<ReconnectorGenomeDescription>(*cell.cellFunction);
+            table.next();
+            AlienImGui::ComboOptionalColor(
+                AlienImGui::ComboColorParameters().name("限制为颜色").textWidth(ContentTextWidth).tooltip(Const::GenomeReconnectorRestrictToColorTooltip),
+                reconnector.restrictToColor);
+            table.next();
+            AlienImGui::Combo(
+                AlienImGui::ComboParameters()
+                    .name("限制为突变体")
+                    .values({"无", "相同突变体", "其他突变体", "游离细胞", "手工细胞", "更简单的突变体", "更复杂的突变体"})
+                    .textWidth(ContentTextWidth)
+                    .tooltip(Const::ReconnectorRestrictToMutantsTooltip),
+                reconnector.restrictToMutants);
+        } break;
+        case CellFunction_Detonator: {
+            table.next();
+            auto& detonator = std::get<DetonatorGenomeDescription>(*cell.cellFunction);
+            AlienImGui::InputInt(
+                AlienImGui::InputIntParameters().name("倒计时").textWidth(ContentTextWidth).tooltip(Const::GenomeDetonatorCountdownTooltip),
+                detonator.countdown);
+            detonator.countdown = std::min(65535, std::max(0, detonator.countdown));
+        } break;
+        }
+
+        table.end();
+
+        switch (type) {
+        case CellFunction_Neuron: {
+            auto& neuron = std::get<NeuronGenomeDescription>(*cell.cellFunction);
+            if (ImGui::TreeNodeEx("神经网络", ImGuiTreeNodeFlags_None)) {
+                AlienImGui::NeuronSelection(
+                    AlienImGui::NeuronSelectionParameters().rightMargin(SubWindowRightMargin), neuron.weights, neuron.biases, neuron.activationFunctions);
+                ImGui::TreePop();
+            }
+        } break;
+        case CellFunction_Constructor: {
+            auto& constructor = std::get<ConstructorGenomeDescription>(*cell.cellFunction);
+            processSubGenomeWidgets(tab, constructor);
+        } break;
+        case CellFunction_Injector: {
+            auto& injector = std::get<InjectorGenomeDescription>(*cell.cellFunction);
+            processSubGenomeWidgets(tab, injector);
+        } break;
+        }
+    }
+    validateAndCorrect(cell);
+}
+
+template <typename Description>
+void GenomeEditorWindow::processSubGenomeWidgets(TabData const& tab, Description& desc)
+{
+    std::string content;
+    if (desc.isMakeGenomeCopy()) {
+        content = "基因组：自复制";
+    } else {
+        auto size = desc.getGenomeData().size();
+        if (size > 0) {
+            content = "基因组：" + std::to_string(size) + " 字节";
+        } else {
+            content = "基因组：无";
+        }
+    }
+    auto width = ImGui::GetContentRegionAvail().x - scale(SubWindowRightMargin);
+    if (ImGui::BeginChild("##", ImVec2(width, scale(60.0f)), true)) {
+        AlienImGui::MonospaceText(content);
+        AlienImGui::HelpMarker(Const::SubGenomeTooltip);
+        if (AlienImGui::Button("清除")) {
+            desc.setGenome(GenomeDescriptionService::get().convertDescriptionToBytes(GenomeDescription()));
+        }
+        ImGui::SameLine();
+        if (AlienImGui::Button("复制")) {
+            _copiedGenome = desc.isMakeGenomeCopy() ? GenomeDescriptionService::get().convertDescriptionToBytes(tab.genome) : desc.getGenomeData();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!_copiedGenome.has_value());
+        if (AlienImGui::Button("粘贴")) {
+            desc.genome = *_copiedGenome;
+            printOverlayMessage("基因组已粘贴");
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (AlienImGui::Button("编辑")) {
+            auto genomeToOpen = desc.isMakeGenomeCopy()
+                ? tab.genome
+                : GenomeDescriptionService::get().convertBytesToDescription(desc.getGenomeData());
+            openTab(genomeToOpen, false);
+        }
+        ImGui::SameLine();
+        if (AlienImGui::Button("设为自复制")) {
+            desc.setMakeSelfCopy();
+        }
+    }
+    ImGui::EndChild();
+}
+
+
+void GenomeEditorWindow::onOpenGenome()
+{
+    GenericFileDialog::get().showOpenFileDialog("打开基因组", "Genome (*.genome){.genome},.*", _startingPath, [&](std::filesystem::path const& path) {
+        auto firstFilename = ifd::FileDialog::Instance().GetResult();
+        auto firstFilenameCopy = firstFilename;
+        _startingPath = firstFilenameCopy.remove_filename().string();
+
+        std::vector<uint8_t> genomeData;
+        if (!SerializerService::get().deserializeGenomeFromFile(genomeData, firstFilename.string())) {
+            GenericMessageDialog::get().information("打开基因组", "无法打开所选文件。");
+        } else {
+            openTab(GenomeDescriptionService::get().convertBytesToDescription(genomeData), false);
+        }
+    });
+}
+
+void GenomeEditorWindow::onSaveGenome()
+{
+    GenericFileDialog::get().showSaveFileDialog(
+        "保存基因组", "Genome (*.genome){.genome},.*", _startingPath, [&](std::filesystem::path const& path) {
+            auto firstFilename = ifd::FileDialog::Instance().GetResult();
+            auto firstFilenameCopy = firstFilename;
+            _startingPath = firstFilenameCopy.remove_filename().string();
+
+            auto const& selectedTab = _tabDatas.at(_selectedTabIndex);
+            auto genomeData = GenomeDescriptionService::get().convertDescriptionToBytes(selectedTab.genome);
+            if (!SerializerService::get().serializeGenomeToFile(firstFilename.string(), genomeData)) {
+                GenericMessageDialog::get().information("保存基因组", "无法保存所选文件。");
+            }
+        });
+}
+
+void GenomeEditorWindow::onUploadGenome()
+{
+    UploadSimulationDialog::get().open(NetworkResourceType_Genome);
+}
+
+void GenomeEditorWindow::onAddNode()
+{
+    auto& tabData = _tabDatas.at(_selectedTabIndex);
+    auto& cells = tabData.genome.cells;
+
+    CellGenomeDescription newNode;
+    if (tabData.selectedNode) {
+        newNode.color = cells.at(*tabData.selectedNode).color;
+        cells.insert(cells.begin() + *tabData.selectedNode + 1, newNode);
+        ++(*tabData.selectedNode);
+    } else {
+        if (!cells.empty()) {
+            newNode.color = cells.back().color;
+        }
+        cells.emplace_back(newNode);
+        tabData.selectedNode = toInt(cells.size() - 1);
+    }
+}
+
+void GenomeEditorWindow::onDeleteNode()
+{
+    auto& tabData = _tabDatas.at(_selectedTabIndex);
+    auto& cells = tabData.genome.cells;
+
+    if (tabData.selectedNode) {
+        cells.erase(cells.begin() + *tabData.selectedNode);
+        if (*tabData.selectedNode == toInt(cells.size())) {
+            if (--(*tabData.selectedNode) < 0) {
+                tabData.selectedNode.reset();
+            }
+        }
+    } else {
+        cells.pop_back();
+        if (!cells.empty()) {
+            tabData.selectedNode = toInt(cells.size() - 1);
+        }
+    }
+    _expandNodes = false;
+}
+
+void GenomeEditorWindow::onNodeDecreaseSequenceNumber()
+{
+    auto& selectedTab = _tabDatas.at(_selectedTabIndex);
+    auto& selectedNode = selectedTab.selectedNode;
+    std::swap(selectedTab.genome.cells.at(*selectedNode), selectedTab.genome.cells.at(*selectedNode - 1));
+    --(*selectedNode);
+    _expandNodes = false;
+}
+
+void GenomeEditorWindow::onNodeIncreaseSequenceNumber()
+{
+    auto& selectedTab = _tabDatas.at(_selectedTabIndex);
+    auto& selectedNode = selectedTab.selectedNode;
+    std::swap(selectedTab.genome.cells.at(*selectedNode), selectedTab.genome.cells.at(*selectedNode + 1));
+    ++(*selectedNode);
+    _expandNodes = false;
+}
+
+void GenomeEditorWindow::onCreateSpore()
+{
+    auto pos = Viewport::get().getCenterInWorldPos();
+    pos.x += (toFloat(std::rand()) / RAND_MAX - 0.5f) * 8;
+    pos.y += (toFloat(std::rand()) / RAND_MAX - 0.5f) * 8;
+
+    auto genomeDesc = getCurrentGenome();
+    auto genome = GenomeDescriptionService::get().convertDescriptionToBytes(genomeDesc);
+
+    auto parameter = _simulationFacade->getSimulationParameters();
+    auto numNodes = GenomeDescriptionService::get().getNumNodesRecursively(genome, true);
+    auto energy = parameter.cellNormalEnergy[EditorModel::get().getDefaultColorCode()] * toFloat(numNodes * 2 + 1);
+    auto cell = CellDescription()
+                    .setPos(pos)
+                    .setEnergy(energy)
+                    .setStiffness(1.0f)
+                    .setMaxConnections(6)
+                    .setExecutionOrderNumber(0)
+                    .setColor(EditorModel::get().getDefaultColorCode())
+                    .setCellFunction(ConstructorDescription().setGenome(genome));
+    auto data = DataDescription().addCell(cell);
+    _simulationFacade->addAndSelectSimulationData(data);
+    EditorModel::get().update();
+
+    printOverlayMessage("孢子已创建");
+}
+
+void GenomeEditorWindow::showPreview(TabData& tab)
+{
+    auto const& genome = _tabDatas.at(_selectedTabIndex).genome;
+    auto preview = PreviewDescriptionService::get().convert(genome, tab.selectedNode, _simulationFacade->getSimulationParameters());
+    if (AlienImGui::ShowPreviewDescription(preview, tab.previewZoom, tab.selectedNode)) {
+        _nodeIndexToJump = tab.selectedNode;
+    }
+}
+
+void GenomeEditorWindow::validateAndCorrect(GenomeHeaderDescription& header) const
+{
+    header.stiffness = std::max(0.0f, std::min(1.0f, header.stiffness));
+    header.connectionDistance = std::max(0.5f, std::min(1.5f, header.connectionDistance));
+    header.numRepetitions = std::max(1, header.numRepetitions);
+    header.numBranches = header.getNumBranches();
+}
+
+void GenomeEditorWindow::validateAndCorrect(CellGenomeDescription& cell) const
+{
+    auto numExecutionOrderNumbers = _simulationFacade->getSimulationParameters().cellNumExecutionOrderNumbers;
+    cell.color = (cell.color + MAX_COLORS) % MAX_COLORS;
+    cell.executionOrderNumber = (cell.executionOrderNumber + numExecutionOrderNumbers) % numExecutionOrderNumbers;
+    if (cell.inputExecutionOrderNumber) {
+        cell.inputExecutionOrderNumber = (*cell.inputExecutionOrderNumber + numExecutionOrderNumbers) % numExecutionOrderNumbers;
+    }
+    if (cell.numRequiredAdditionalConnections) {
+        cell.numRequiredAdditionalConnections = (*cell.numRequiredAdditionalConnections + MAX_CELL_BONDS + 1) % (MAX_CELL_BONDS + 1);
+    }
+    cell.energy = std::min(std::max(cell.energy, 50.0f), 250.0f);
+
+    switch (cell.getCellFunctionType()) {
+    case CellFunction_Constructor: {
+        auto& constructor = std::get<ConstructorGenomeDescription>(*cell.cellFunction);
+        if (constructor.mode < 0) {
+            constructor.mode = 0;
+        }
+        constructor.constructionActivationTime = ((constructor.constructionActivationTime % Const::MaxActivationTime) + Const::MaxActivationTime) % Const::MaxActivationTime;
+    } break;
+    case CellFunction_Sensor: {
+        auto& sensor = std::get<SensorGenomeDescription>(*cell.cellFunction);
+        sensor.minDensity = std::max(0.0f, std::min(1.0f, sensor.minDensity));
+        if (sensor.minRange) {
+            sensor.minRange = std::max(0, std::min(127, *sensor.minRange));
+        }
+        if (sensor.maxRange) {
+            sensor.maxRange = std::max(0, std::min(127, *sensor.maxRange));
+        }
+    } break;
+    case CellFunction_Nerve: {
+        auto& nerve = std::get<NerveGenomeDescription>(*cell.cellFunction);
+        nerve.pulseMode = std::max(0, nerve.pulseMode);
+        nerve.alternationMode = std::max(0, nerve.alternationMode);
+    } break;
+    }
+}
+
+void GenomeEditorWindow::scheduleAddTab(GenomeDescription const& genome)
+{
+    TabData newTab;
+    newTab.id = ++_tabSequenceNumber;
+    newTab.genome = genome;
+    _tabToAdd = newTab;
+}
+
+void GenomeEditorWindow::updateGeometry(GenomeDescription& genome, ConstructionShape shape)
+{
+    auto shapeGenerator = ShapeGeneratorFactory::create(shape);
+    if (!shapeGenerator) {
+        return;
+    }
+    genome.header.angleAlignment = shapeGenerator->getConstructorAngleAlignment();
+    for (auto& cell : genome.cells) {
+        auto shapeGenerationResult = shapeGenerator->generateNextConstructionData();
+        cell.referenceAngle = shapeGenerationResult.angle;
+        cell.numRequiredAdditionalConnections = shapeGenerationResult.numRequiredAdditionalConnections;
+    }
+}
+
+void GenomeEditorWindow::setCurrentGenome(GenomeDescription const& genome)
+{
+    _tabDatas.at(_selectedTabIndex).genome = genome;
+}
+
